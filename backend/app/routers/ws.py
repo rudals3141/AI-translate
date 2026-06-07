@@ -1,189 +1,254 @@
-from fastapi import APIRouter, WebSocket, WebSocketDisconnect
-from sqlalchemy import select
-from sqlalchemy.orm import selectinload
+import asyncio
+from fastapi import APIRouter, WebSocket, WebSocketDisconnect, Query
+from sqlalchemy import select, func as sqlfunc
+
 from ..database import AsyncSessionLocal
-from ..models import Session, Transcript
-from ..graph import translate_text_stream, summarize_session
-import json
-import uuid
-from datetime import datetime
+from ..models.room import Room, Transcript, TranslationCache
+from ..graph.translation_graph import translate_text_stream
+from ..connection_manager import manager
 
 router = APIRouter()
 
 
-@router.websocket("/ws")
-async def websocket_endpoint(websocket: WebSocket):
-    await websocket.accept()
-    current_session_id: str | None = None
-
-    try:
-        while True:
-            data = await websocket.receive_text()
-            message = json.loads(data)
-            msg_type = message.get("type")
-
-            if msg_type == "start_session":
-                current_session_id = await handle_start_session(
-                    websocket, message.get("data", {})
-                )
-            elif msg_type == "transcript":
-                await handle_transcript(websocket, message.get("data", {}))
-            elif msg_type == "end_session":
-                await handle_end_session(websocket, message.get("data", {}))
-                current_session_id = None
-
-    except WebSocketDisconnect:
-        pass
-    except Exception as e:
-        try:
-            await websocket.send_json(
-                {"type": "error", "data": {"message": str(e)}}
+async def _get_or_translate(transcript: Transcript, target_lang: str, source_lang: str) -> str:
+    """Return cached translation or translate and cache."""
+    async with AsyncSessionLocal() as db:
+        result = await db.execute(
+            select(TranslationCache).where(
+                TranslationCache.transcript_id == transcript.id,
+                TranslationCache.target_lang == target_lang,
             )
+        )
+        cached = result.scalar_one_or_none()
+        if cached:
+            return cached.translated_text
+
+        if target_lang == source_lang:
+            translated = transcript.original_text
+        else:
+            chunks: list[str] = []
+            async for chunk in translate_text_stream(transcript.original_text, source_lang, target_lang):
+                chunks.append(chunk)
+            translated = "".join(chunks)
+
+        try:
+            db.add(TranslationCache(
+                transcript_id=transcript.id,
+                target_lang=target_lang,
+                translated_text=translated,
+            ))
+            await db.commit()
         except Exception:
             pass
 
-
-async def handle_start_session(websocket: WebSocket, data: dict) -> str:
-    session_id = str(uuid.uuid4())
-    title = data.get(
-        "title", f"Session {datetime.now().strftime('%Y-%m-%d %H:%M')}"
-    )
-
-    async with AsyncSessionLocal() as db:
-        session = Session(
-            id=session_id,
-            title=title,
-            source_lang=data.get("source_lang", "ko"),
-            target_lang=data.get("target_lang", "en"),
-            created_at=datetime.utcnow(),
-        )
-        db.add(session)
-        await db.commit()
-
-    await websocket.send_json(
-        {"type": "session_started", "data": {"session_id": session_id}}
-    )
-    return session_id
+        return translated
 
 
-async def handle_transcript(websocket: WebSocket, data: dict):
-    session_id = data.get("session_id", "")
-    text = data.get("text", "").strip()
+async def _translate_and_stream(
+    room_id: str,
+    transcript_id: int,
+    original_text: str,
+    source_lang: str,
+    target_lang: str,
+):
+    """Stream translation to guests with target_lang, then cache."""
+    await manager.broadcast_to_guests_by_lang(room_id, target_lang, {
+        "type": "translation_start",
+        "transcript_id": transcript_id,
+        "original": original_text,
+    })
 
-    if not text or not session_id:
-        return
-
-    async with AsyncSessionLocal() as db:
-        result = await db.execute(
-            select(Session).where(Session.id == session_id)
-        )
-        session = result.scalar_one_or_none()
-        if not session:
-            await websocket.send_json(
-                {"type": "error", "data": {"message": "Session not found"}}
-            )
-            return
-        source_lang = session.source_lang
-        target_lang = session.target_lang
-
-    await websocket.send_json(
-        {"type": "translation_start", "data": {"original": text}}
-    )
-
-    full_translated = ""
-    try:
-        async for chunk in translate_text_stream(text, source_lang, target_lang):
-            full_translated += chunk
-            await websocket.send_json(
-                {"type": "translation_chunk", "data": {"chunk": chunk}}
-            )
-    except Exception as e:
-        await websocket.send_json(
-            {"type": "error", "data": {"message": f"Translation failed: {e}"}}
-        )
-        return
-
-    async with AsyncSessionLocal() as db:
-        transcript = Transcript(
-            session_id=session_id,
-            original_text=text,
-            translated_text=full_translated,
-            timestamp=datetime.utcnow(),
-        )
-        db.add(transcript)
-        await db.commit()
-        await db.refresh(transcript)
-
-    await websocket.send_json(
-        {
+    if target_lang == source_lang:
+        await manager.broadcast_to_guests_by_lang(room_id, target_lang, {
             "type": "translation_complete",
-            "data": {
-                "id": transcript.id,
-                "original": text,
-                "translated": full_translated,
-                "timestamp": transcript.timestamp.isoformat(),
-            },
-        }
-    )
-
-
-async def handle_end_session(websocket: WebSocket, data: dict):
-    session_id = data.get("session_id", "")
-    if not session_id:
+            "transcript_id": transcript_id,
+            "translated": original_text,
+        })
         return
 
-    async with AsyncSessionLocal() as db:
-        result = await db.execute(
-            select(Session)
-            .options(selectinload(Session.transcripts))
-            .where(Session.id == session_id)
-        )
-        session = result.scalar_one_or_none()
-        if not session:
-            return
-
-        session.ended_at = datetime.utcnow()
-        await db.commit()
-
-        transcripts_data = [
-            {"original": t.original_text, "translated": t.translated_text}
-            for t in session.transcripts
-        ]
-        source_lang = session.source_lang
-        target_lang = session.target_lang
-
-    if not transcripts_data:
-        await websocket.send_json(
-            {"type": "summary", "data": {"session_id": session_id, "summary": None}}
-        )
+    full_translation = ""
+    try:
+        async for chunk in translate_text_stream(original_text, source_lang, target_lang):
+            full_translation += chunk
+            await manager.broadcast_to_guests_by_lang(room_id, target_lang, {
+                "type": "translation_chunk",
+                "transcript_id": transcript_id,
+                "chunk": chunk,
+            })
+    except Exception as e:
+        await manager.broadcast_to_guests_by_lang(room_id, target_lang, {
+            "type": "translation_error",
+            "transcript_id": transcript_id,
+            "error": str(e),
+        })
         return
-
-    await websocket.send_json(
-        {"type": "summary_generating", "data": {"session_id": session_id}}
-    )
 
     try:
-        summary = await summarize_session(transcripts_data, source_lang, target_lang)
-
         async with AsyncSessionLocal() as db:
-            result = await db.execute(
-                select(Session).where(Session.id == session_id)
+            existing = await db.execute(
+                select(TranslationCache).where(
+                    TranslationCache.transcript_id == transcript_id,
+                    TranslationCache.target_lang == target_lang,
+                )
             )
-            session = result.scalar_one_or_none()
-            if session:
-                session.ai_summary = summary
+            if not existing.scalar_one_or_none():
+                db.add(TranslationCache(
+                    transcript_id=transcript_id,
+                    target_lang=target_lang,
+                    translated_text=full_translation,
+                ))
                 await db.commit()
+    except Exception:
+        pass
 
-        await websocket.send_json(
-            {
-                "type": "summary",
-                "data": {"session_id": session_id, "summary": summary},
-            }
-        )
-    except Exception as e:
-        await websocket.send_json(
-            {
-                "type": "error",
-                "data": {"message": f"Summary generation failed: {e}"},
-            }
-        )
+    await manager.broadcast_to_guests_by_lang(room_id, target_lang, {
+        "type": "translation_complete",
+        "transcript_id": transcript_id,
+        "translated": full_translation,
+    })
+
+
+@router.websocket("/ws/host/{room_id}")
+async def host_websocket(
+    websocket: WebSocket,
+    room_id: str,
+    token: str = Query(...),
+):
+    async with AsyncSessionLocal() as db:
+        result = await db.execute(select(Room).where(Room.id == room_id))
+        room = result.scalar_one_or_none()
+
+    if not room or room.host_token != token:
+        await websocket.close(code=4003, reason="Invalid room or token")
+        return
+
+    source_lang = room.source_lang
+    session_id = await manager.connect(room_id, websocket, role="host")
+    manager.set_room_meta(room_id, source_lang)
+
+    try:
+        await websocket.send_json({
+            "type": "connected",
+            "room_id": room_id,
+            "title": room.title,
+            "source_lang": source_lang,
+            "guest_count": manager.get_guest_count(room_id),
+        })
+
+        while True:
+            data = await websocket.receive_json()
+            msg_type = data.get("type")
+
+            if msg_type == "transcript":
+                text = (data.get("text") or "").strip()
+                if not text:
+                    continue
+
+                async with AsyncSessionLocal() as db:
+                    seq_result = await db.execute(
+                        select(sqlfunc.count()).where(Transcript.room_id == room_id)
+                    )
+                    count = seq_result.scalar() or 0
+
+                    transcript = Transcript(room_id=room_id, original_text=text, sequence=count)
+                    db.add(transcript)
+                    await db.commit()
+                    await db.refresh(transcript)
+
+                await websocket.send_json({
+                    "type": "transcript_saved",
+                    "id": transcript.id,
+                    "text": text,
+                    "sequence": transcript.sequence,
+                    "guest_count": manager.get_guest_count(room_id),
+                })
+
+                for lang in manager.get_unique_guest_languages(room_id):
+                    asyncio.create_task(
+                        _translate_and_stream(room_id, transcript.id, text, source_lang, lang)
+                    )
+
+            elif msg_type == "ping":
+                await websocket.send_json({"type": "pong"})
+
+    except WebSocketDisconnect:
+        pass
+    finally:
+        manager.disconnect(room_id, session_id)
+        await manager.broadcast_to_all_guests(room_id, {"type": "host_disconnected"})
+
+
+@router.websocket("/ws/guest/{room_id}")
+async def guest_websocket(
+    websocket: WebSocket,
+    room_id: str,
+    lang: str = Query(default="en"),
+):
+    async with AsyncSessionLocal() as db:
+        result = await db.execute(select(Room).where(Room.id == room_id))
+        room = result.scalar_one_or_none()
+
+    if not room:
+        await websocket.close(code=4004, reason="Room not found")
+        return
+
+    source_lang = room.source_lang
+    session_id = await manager.connect(room_id, websocket, role="guest", target_lang=lang)
+
+    try:
+        await websocket.send_json({
+            "type": "connected",
+            "room_id": room_id,
+            "title": room.title,
+            "source_lang": source_lang,
+            "target_lang": lang,
+            "host_connected": manager.is_host_connected(room_id),
+        })
+
+        # Send full transcript history translated to guest's language
+        async with AsyncSessionLocal() as db:
+            history_result = await db.execute(
+                select(Transcript)
+                .where(Transcript.room_id == room_id)
+                .order_by(Transcript.sequence)
+            )
+            transcripts = history_result.scalars().all()
+
+        for t in transcripts:
+            translated = await _get_or_translate(t, lang, source_lang)
+            await websocket.send_json({
+                "type": "history_item",
+                "transcript_id": t.id,
+                "original": t.original_text,
+                "translated": translated,
+                "sequence": t.sequence,
+            })
+
+        await websocket.send_json({"type": "history_complete", "count": len(transcripts)})
+
+        # Notify host of new guest
+        await manager.broadcast_to_hosts(room_id, {
+            "type": "guest_count",
+            "count": manager.get_guest_count(room_id),
+        })
+
+        while True:
+            data = await websocket.receive_json()
+            msg_type = data.get("type")
+
+            if msg_type == "ping":
+                await websocket.send_json({"type": "pong"})
+            elif msg_type == "change_lang":
+                new_lang = data.get("lang", lang)
+                lang = new_lang
+                manager.update_guest_lang(room_id, session_id, new_lang)
+                await websocket.send_json({"type": "lang_changed", "lang": new_lang})
+
+    except WebSocketDisconnect:
+        pass
+    finally:
+        manager.disconnect(room_id, session_id)
+        await manager.broadcast_to_hosts(room_id, {
+            "type": "guest_count",
+            "count": manager.get_guest_count(room_id),
+        })

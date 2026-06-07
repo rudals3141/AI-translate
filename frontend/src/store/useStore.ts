@@ -1,80 +1,129 @@
 import { create } from 'zustand'
-import { TranscriptItem } from '../types'
+import { TranscriptItem, StreamingItem } from '../types'
 
-interface StreamingTranslation {
-  original: string
-  translated: string
-}
-
-interface TranslationStore {
-  currentSessionId: string | null
-  isRecording: boolean
+// ── Host store ────────────────────────────────────────────────
+interface HostStore {
+  roomId: string | null
+  roomTitle: string
+  sourceLang: string
+  hostToken: string | null
+  transcripts: { id: number; text: string; sequence: number }[]
+  guestCount: number
   isConnected: boolean
-  transcripts: TranscriptItem[]
-  streamingTranslation: StreamingTranslation | null
-  currentSpeaking: string
-  summary: string | null
-  isSummaryGenerating: boolean
-  sourceLanguage: string
-  targetLanguage: string
-  sessionTitle: string
+  isRecording: boolean
+  interimText: string
 
-  setCurrentSessionId: (id: string | null) => void
-  setIsRecording: (v: boolean) => void
+  setRoom: (roomId: string, title: string, sourceLang: string, token: string) => void
+  addTranscript: (t: { id: number; text: string; sequence: number }) => void
+  setGuestCount: (n: number) => void
   setIsConnected: (v: boolean) => void
-  addTranscript: (t: TranscriptItem) => void
-  setStreamingTranslation: (v: StreamingTranslation | null) => void
-  appendStreamingChunk: (chunk: string) => void
-  setCurrentSpeaking: (text: string) => void
-  setSummary: (s: string | null) => void
-  setIsSummaryGenerating: (v: boolean) => void
-  setSourceLanguage: (lang: string) => void
-  setTargetLanguage: (lang: string) => void
-  setSessionTitle: (title: string) => void
-  resetSession: () => void
+  setIsRecording: (v: boolean) => void
+  setInterimText: (t: string) => void
+  reset: () => void
 }
 
-export const useTranslationStore = create<TranslationStore>((set) => ({
-  currentSessionId: null,
-  isRecording: false,
-  isConnected: false,
+export const useHostStore = create<HostStore>((set) => ({
+  roomId: null,
+  roomTitle: '',
+  sourceLang: 'ko',
+  hostToken: null,
   transcripts: [],
-  streamingTranslation: null,
-  currentSpeaking: '',
-  summary: null,
-  isSummaryGenerating: false,
-  sourceLanguage: 'ko',
-  targetLanguage: 'en',
-  sessionTitle: '',
+  guestCount: 0,
+  isConnected: false,
+  isRecording: false,
+  interimText: '',
 
-  setCurrentSessionId: (id) => set({ currentSessionId: id }),
-  setIsRecording: (v) => set({ isRecording: v }),
+  setRoom: (roomId, roomTitle, sourceLang, hostToken) =>
+    set({ roomId, roomTitle, sourceLang, hostToken }),
+  addTranscript: (t) => set((s) => ({ transcripts: [...s.transcripts, t] })),
+  setGuestCount: (n) => set({ guestCount: n }),
   setIsConnected: (v) => set({ isConnected: v }),
-  addTranscript: (t) => set((state) => ({ transcripts: [...state.transcripts, t] })),
-  setStreamingTranslation: (v) => set({ streamingTranslation: v }),
-  appendStreamingChunk: (chunk) =>
-    set((state) => ({
-      streamingTranslation: state.streamingTranslation
-        ? {
-            ...state.streamingTranslation,
-            translated: state.streamingTranslation.translated + chunk,
-          }
-        : null,
-    })),
-  setCurrentSpeaking: (text) => set({ currentSpeaking: text }),
-  setSummary: (s) => set({ summary: s }),
-  setIsSummaryGenerating: (v) => set({ isSummaryGenerating: v }),
-  setSourceLanguage: (lang) => set({ sourceLanguage: lang }),
-  setTargetLanguage: (lang) => set({ targetLanguage: lang }),
-  setSessionTitle: (title) => set({ sessionTitle: title }),
-  resetSession: () =>
+  setIsRecording: (v) => set({ isRecording: v }),
+  setInterimText: (t) => set({ interimText: t }),
+  reset: () =>
     set({
-      currentSessionId: null,
-      isRecording: false,
+      roomId: null,
+      roomTitle: '',
+      sourceLang: 'ko',
+      hostToken: null,
       transcripts: [],
-      streamingTranslation: null,
-      currentSpeaking: '',
-      summary: null,
-      isSummaryGenerating: false,
+      guestCount: 0,
+      isConnected: false,
+      isRecording: false,
+      interimText: '',
+    }),
+}))
+
+// ── Guest store ────────────────────────────────────────────────
+interface GuestStore {
+  roomId: string | null
+  roomTitle: string
+  sourceLang: string
+  targetLang: string
+  translations: TranscriptItem[]
+  streaming: StreamingItem | null
+  historyLoaded: boolean
+  isConnected: boolean
+  hostConnected: boolean
+
+  setRoom: (roomId: string, title: string, sourceLang: string) => void
+  setTargetLang: (lang: string) => void
+  addHistoryItem: (item: TranscriptItem) => void
+  setHistoryLoaded: (v: boolean) => void
+  startStreaming: (transcript_id: number, original: string) => void
+  appendChunk: (transcript_id: number, chunk: string) => void
+  completeStreaming: (transcript_id: number, translated: string) => void
+  setIsConnected: (v: boolean) => void
+  setHostConnected: (v: boolean) => void
+  reset: () => void
+}
+
+export const useGuestStore = create<GuestStore>((set) => ({
+  roomId: null,
+  roomTitle: '',
+  sourceLang: '',
+  targetLang: 'en',
+  translations: [],
+  streaming: null,
+  historyLoaded: false,
+  isConnected: false,
+  hostConnected: false,
+
+  setRoom: (roomId, roomTitle, sourceLang) => set({ roomId, roomTitle, sourceLang }),
+  setTargetLang: (lang) => set({ targetLang: lang }),
+  addHistoryItem: (item) => set((s) => ({ translations: [...s.translations, item] })),
+  setHistoryLoaded: (v) => set({ historyLoaded: v }),
+  startStreaming: (transcript_id, original) =>
+    set({ streaming: { transcript_id, original, translated: '' } }),
+  appendChunk: (transcript_id, chunk) =>
+    set((s) =>
+      s.streaming?.transcript_id === transcript_id
+        ? { streaming: { ...s.streaming, translated: s.streaming.translated + chunk } }
+        : {}
+    ),
+  completeStreaming: (transcript_id, translated) =>
+    set((s) => {
+      const item = s.streaming
+      if (!item || item.transcript_id !== transcript_id) return { streaming: null }
+      return {
+        streaming: null,
+        translations: [
+          ...s.translations,
+          { id: transcript_id, original: item.original, translated, sequence: s.translations.length },
+        ],
+      }
+    }),
+  setIsConnected: (v) => set({ isConnected: v }),
+  setHostConnected: (v) => set({ hostConnected: v }),
+  reset: () =>
+    set({
+      roomId: null,
+      roomTitle: '',
+      sourceLang: '',
+      translations: [],
+      streaming: null,
+      historyLoaded: false,
+      isConnected: false,
+      hostConnected: false,
     }),
 }))

@@ -1,33 +1,26 @@
+export interface Room {
+  id: string
+  title: string
+  source_lang: string
+  is_active: boolean
+  guest_count?: number
+  host_connected?: boolean
+}
+
 export interface TranscriptItem {
   id: number
   original: string
   translated: string
-  timestamp: string
+  sequence: number
 }
 
-export interface SessionSummary {
-  id: string
-  title: string
-  source_lang: string
-  target_lang: string
-  created_at: string
-  ended_at: string | null
-  has_audio: boolean
-  has_summary: boolean
-}
-
-export interface SessionDetail extends SessionSummary {
-  ai_summary: string | null
-  transcripts: {
-    id: number
-    original_text: string
-    translated_text: string
-    timestamp: string
-  }[]
+export interface StreamingItem {
+  transcript_id: number
+  original: string
+  translated: string
 }
 
 export const LANGUAGES: Record<string, { label: string; flag: string; bcp47: string }> = {
-  auto: { label: 'Auto-detect', flag: '🌐', bcp47: '' },
   ko: { label: '한국어', flag: '🇰🇷', bcp47: 'ko-KR' },
   en: { label: 'English', flag: '🇺🇸', bcp47: 'en-US' },
   ja: { label: '日本語', flag: '🇯🇵', bcp47: 'ja-JP' },
@@ -37,16 +30,18 @@ export const LANGUAGES: Record<string, { label: string; flag: string; bcp47: str
   de: { label: 'Deutsch', flag: '🇩🇪', bcp47: 'de-DE' },
 }
 
-export type WsMessageType =
-  | 'session_started'
-  | 'translation_start'
-  | 'translation_chunk'
-  | 'translation_complete'
-  | 'summary_generating'
-  | 'summary'
-  | 'error'
+export type LanguageCode = keyof typeof LANGUAGES
 
-export interface WsMessage {
-  type: WsMessageType
-  data: Record<string, unknown>
-}
+export type WSMessage =
+  | { type: 'connected'; room_id: string; title: string; source_lang: string; guest_count?: number; target_lang?: string; host_connected?: boolean }
+  | { type: 'transcript_saved'; id: number; text: string; sequence: number; guest_count: number }
+  | { type: 'guest_count'; count: number }
+  | { type: 'translation_start'; transcript_id: number; original: string }
+  | { type: 'translation_chunk'; transcript_id: number; chunk: string }
+  | { type: 'translation_complete'; transcript_id: number; translated: string }
+  | { type: 'translation_error'; transcript_id: number; error: string }
+  | { type: 'history_item'; transcript_id: number; original: string; translated: string; sequence: number }
+  | { type: 'history_complete'; count: number }
+  | { type: 'host_disconnected' }
+  | { type: 'lang_changed'; lang: string }
+  | { type: 'pong' }

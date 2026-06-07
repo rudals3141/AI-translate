@@ -1,202 +1,124 @@
-import { useCallback, useState } from 'react'
-import { useTranslationStore } from '../store/useStore'
-import { useWebSocket } from '../hooks/useWebSocket'
-import { useSpeechRecognition } from '../hooks/useSpeechRecognition'
-import { useAudioRecorder } from '../hooks/useAudioRecorder'
-import { uploadAudio } from '../services/api'
-import RecordingControl from '../components/recording/RecordingControl'
-import AudioVisualizer from '../components/recording/AudioVisualizer'
-import TranslationPanel from '../components/translation/TranslationPanel'
-import { TranscriptItem } from '../types'
-import { Loader2, Sparkles } from 'lucide-react'
+import { useState } from 'react'
+import { useNavigate } from 'react-router-dom'
+import { createRoom } from '../services/api'
+import { LANGUAGES } from '../types'
+import { Mic, Users, Loader2, Radio } from 'lucide-react'
 
 export default function Home() {
-  const {
-    isRecording,
-    currentSessionId,
-    currentSpeaking,
-    summary,
-    isSummaryGenerating,
-    sourceLanguage,
-    targetLanguage,
-    sessionTitle,
-    setCurrentSessionId,
-    setIsRecording,
-    setIsConnected,
-    addTranscript,
-    setStreamingTranslation,
-    appendStreamingChunk,
-    setCurrentSpeaking,
-    setSummary,
-    setIsSummaryGenerating,
-    resetSession,
-  } = useTranslationStore()
+  const navigate = useNavigate()
 
-  const [error, setError] = useState<string | null>(null)
-  const sessionIdRef = { current: currentSessionId }
+  // Create room state
+  const [title, setTitle] = useState('')
+  const [sourceLang, setSourceLang] = useState('ko')
+  const [creating, setCreating] = useState(false)
+  const [createError, setCreateError] = useState('')
 
-  const handleMessage = useCallback(
-    (data: Record<string, unknown>) => {
-      const type = data.type as string
-      const payload = data.data as Record<string, unknown>
+  // Join room state
+  const [roomCode, setRoomCode] = useState('')
+  const [joinError, setJoinError] = useState('')
 
-      switch (type) {
-        case 'session_started':
-          setCurrentSessionId(payload.session_id as string)
-          sessionIdRef.current = payload.session_id as string
-          break
-        case 'translation_start':
-          setStreamingTranslation({ original: payload.original as string, translated: '' })
-          setCurrentSpeaking('')
-          break
-        case 'translation_chunk':
-          appendStreamingChunk(payload.chunk as string)
-          break
-        case 'translation_complete':
-          addTranscript(payload as unknown as TranscriptItem)
-          setStreamingTranslation(null)
-          break
-        case 'summary_generating':
-          setIsSummaryGenerating(true)
-          break
-        case 'summary':
-          setSummary(payload.summary as string | null)
-          setIsSummaryGenerating(false)
-          break
-        case 'error':
-          setError(payload.message as string)
-          break
-      }
-    },
-    [
-      setCurrentSessionId,
-      setStreamingTranslation,
-      appendStreamingChunk,
-      addTranscript,
-      setCurrentSpeaking,
-      setSummary,
-      setIsSummaryGenerating,
-    ]
-  )
-
-  const { connect, disconnect, sendMessage } = useWebSocket({
-    onMessage: handleMessage,
-    onConnect: () => setIsConnected(true),
-    onDisconnect: () => setIsConnected(false),
-  })
-
-  const { start: startAudio, stop: stopAudio } = useAudioRecorder()
-
-  const handleFinalResult = useCallback(
-    (text: string) => {
-      if (sessionIdRef.current) {
-        sendMessage('transcript', {
-          session_id: sessionIdRef.current,
-          text,
-        })
-      }
-    },
-    [sendMessage]
-  )
-
-  const { start: startSpeech, stop: stopSpeech, isSupported } = useSpeechRecognition({
-    language: sourceLanguage,
-    onInterimResult: setCurrentSpeaking,
-    onFinalResult: handleFinalResult,
-    onError: (err) => setError(err),
-  })
-
-  const handleStart = async () => {
-    if (!isSupported) {
-      setError('음성 인식이 지원되지 않습니다. Chrome 브라우저를 사용해주세요.')
-      return
-    }
-
-    setError(null)
-    resetSession()
-    connect()
-
-    await new Promise((r) => setTimeout(r, 600))
-
-    sendMessage('start_session', {
-      title: sessionTitle || `번역 ${new Date().toLocaleDateString('ko-KR')}`,
-      source_lang: sourceLanguage,
-      target_lang: targetLanguage,
-    })
-
-    startSpeech()
-
+  const handleCreate = async (e: React.FormEvent) => {
+    e.preventDefault()
+    if (!title.trim()) { setCreateError('제목을 입력해주세요.'); return }
+    setCreating(true)
+    setCreateError('')
     try {
-      await startAudio()
+      const room = await createRoom(title.trim(), sourceLang)
+      navigate(`/host/${room.id}?token=${room.host_token}`)
     } catch {
-      console.warn('Audio recording failed - continuing without recording')
+      setCreateError('방 생성에 실패했습니다.')
+      setCreating(false)
     }
-
-    setIsRecording(true)
   }
 
-  const handleStop = async () => {
-    setIsRecording(false)
-    stopSpeech()
-
-    let audioBlob: Blob | null = null
-    try {
-      audioBlob = await stopAudio()
-    } catch {
-      console.warn('Failed to stop audio recording')
-    }
-
-    if (audioBlob && currentSessionId) {
-      try {
-        await uploadAudio(currentSessionId, audioBlob)
-      } catch {
-        console.warn('Failed to upload audio')
-      }
-    }
-
-    if (currentSessionId) {
-      sendMessage('end_session', { session_id: currentSessionId })
-    }
-
-    setTimeout(() => disconnect(), 5000)
+  const handleJoin = (e: React.FormEvent) => {
+    e.preventDefault()
+    const code = roomCode.trim().toUpperCase()
+    if (!code) { setJoinError('방 코드를 입력해주세요.'); return }
+    if (code.length !== 6) { setJoinError('방 코드는 6자리입니다.'); return }
+    navigate(`/room/${code}`)
   }
 
   return (
-    <div className="max-w-6xl mx-auto px-4 py-6 flex flex-col gap-4 h-[calc(100vh-3.5rem)]">
-      <div className="grid grid-cols-1 lg:grid-cols-3 gap-4 flex-shrink-0">
-        <div className="lg:col-span-2">
-          <RecordingControl onStart={handleStart} onStop={handleStop} error={error} />
+    <div className="min-h-screen bg-zinc-950 flex flex-col items-center justify-center p-4">
+      <div className="mb-10 text-center">
+        <div className="flex items-center justify-center gap-2 mb-2">
+          <Radio size={28} className="text-blue-400" />
+          <h1 className="text-3xl font-bold text-white">AI 실시간 번역</h1>
         </div>
-        <div className="flex flex-col items-center justify-center bg-zinc-900 border border-zinc-800 rounded-2xl p-4">
-          <AudioVisualizer isRecording={isRecording} isSpeaking={!!currentSpeaking} />
-          <p className="text-xs text-zinc-500 mt-2 text-center">
-            {isRecording
-              ? currentSpeaking
-                ? '음성 인식 중...'
-                : '대기 중...'
-              : '마이크 대기'}
-          </p>
-        </div>
+        <p className="text-zinc-400 text-sm">발표자가 말하는 내용을 각자의 언어로 실시간 번역</p>
       </div>
 
-      <TranslationPanel />
-
-      {(isSummaryGenerating || summary) && (
-        <div className="bg-zinc-900 border border-zinc-800 rounded-2xl p-4 flex-shrink-0">
-          <div className="flex items-center gap-2 mb-2">
-            <Sparkles size={14} className="text-purple-400" />
-            <h3 className="text-sm font-medium text-purple-300">AI 요약</h3>
+      <div className="w-full max-w-3xl grid grid-cols-1 md:grid-cols-2 gap-6">
+        {/* Create room */}
+        <div className="bg-zinc-900 border border-zinc-800 rounded-2xl p-6">
+          <div className="flex items-center gap-2 mb-4">
+            <Mic size={18} className="text-blue-400" />
+            <h2 className="text-lg font-semibold text-white">방 만들기</h2>
           </div>
-          {isSummaryGenerating ? (
-            <div className="flex items-center gap-2 text-zinc-500 text-sm">
-              <Loader2 size={14} className="animate-spin" />
-              요약 생성 중...
+          <form onSubmit={handleCreate} className="flex flex-col gap-3">
+            <div>
+              <label className="text-xs text-zinc-400 block mb-1">발표 제목</label>
+              <input
+                className="w-full bg-zinc-800 border border-zinc-700 rounded-lg px-3 py-2 text-white text-sm focus:outline-none focus:border-blue-500"
+                placeholder="예: 팀 주간 회의"
+                value={title}
+                onChange={(e) => setTitle(e.target.value)}
+              />
             </div>
-          ) : (
-            <p className="text-sm text-zinc-300 leading-relaxed whitespace-pre-wrap">{summary}</p>
-          )}
+            <div>
+              <label className="text-xs text-zinc-400 block mb-1">발표 언어</label>
+              <select
+                className="w-full bg-zinc-800 border border-zinc-700 rounded-lg px-3 py-2 text-white text-sm focus:outline-none focus:border-blue-500"
+                value={sourceLang}
+                onChange={(e) => setSourceLang(e.target.value)}
+              >
+                {Object.entries(LANGUAGES).map(([code, { label, flag }]) => (
+                  <option key={code} value={code}>{flag} {label}</option>
+                ))}
+              </select>
+            </div>
+            {createError && <p className="text-red-400 text-xs">{createError}</p>}
+            <button
+              type="submit"
+              disabled={creating}
+              className="mt-1 bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-white font-medium py-2 rounded-lg text-sm flex items-center justify-center gap-2 transition-colors"
+            >
+              {creating ? <><Loader2 size={14} className="animate-spin" /> 생성 중...</> : '방 만들기'}
+            </button>
+          </form>
         </div>
-      )}
+
+        {/* Join room */}
+        <div className="bg-zinc-900 border border-zinc-800 rounded-2xl p-6">
+          <div className="flex items-center gap-2 mb-4">
+            <Users size={18} className="text-green-400" />
+            <h2 className="text-lg font-semibold text-white">방 입장하기</h2>
+          </div>
+          <form onSubmit={handleJoin} className="flex flex-col gap-3">
+            <div>
+              <label className="text-xs text-zinc-400 block mb-1">방 코드 (6자리)</label>
+              <input
+                className="w-full bg-zinc-800 border border-zinc-700 rounded-lg px-3 py-2 text-white text-sm tracking-widest font-mono uppercase focus:outline-none focus:border-green-500"
+                placeholder="ABC123"
+                maxLength={6}
+                value={roomCode}
+                onChange={(e) => setRoomCode(e.target.value.toUpperCase())}
+              />
+            </div>
+            <p className="text-xs text-zinc-500">
+              입장 후 원하는 번역 언어를 선택하면 발표 내용을 실시간으로 번역해서 보여줍니다.
+            </p>
+            {joinError && <p className="text-red-400 text-xs">{joinError}</p>}
+            <button
+              type="submit"
+              className="mt-1 bg-green-700 hover:bg-green-600 text-white font-medium py-2 rounded-lg text-sm transition-colors"
+            >
+              입장하기
+            </button>
+          </form>
+        </div>
+      </div>
     </div>
   )
 }
